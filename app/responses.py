@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .classification import support_coords
 from .core import Frame, View
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .classification import ClassificationResult, PatchResult
 
 
 def frame_summary(frame: Frame, initial_view_id: int | None = None) -> dict[str, Any]:
@@ -153,3 +157,137 @@ def frame_detail(frame: Frame) -> dict[str, Any]:
         }
     )
     return summary
+
+
+# --------------------------------------------------------------------------- #
+# Voxel classification responses
+# --------------------------------------------------------------------------- #
+def _coord(coord: tuple[int, ...]) -> list[int]:
+    return [int(x) for x in coord]
+
+
+def classification_output(result: "ClassificationResult") -> dict[str, Any]:
+    """Full response for single-view voxel classification."""
+    labels: list[dict[str, Any]] = []
+    for coord in result.query_coords:
+        output = result.labels[coord]
+        if output is None:
+            continue
+        labels.append(
+            {
+                "voxel_coord": _coord(coord),
+                "coord": _coord(coord),
+                "label": output.label,
+                "class_index": output.label,
+                "logits": output.logits,
+                "scores": output.logits,
+            }
+        )
+
+    label_by_coord = {
+        ",".join(str(x) for x in coord): (
+            None if output is None
+            else {"label": output.label, "logits": output.logits}
+        )
+        for coord, output in result.labels.items()
+    }
+
+    stats = result.stats()
+    return {
+        "view_id": result.view.view_id,
+        "id": result.view.view_id,
+        "frame_id": result.view.frame.frame_id,
+        "num_classes": result.weights.num_classes,
+        "weights": result.weights.summary(),
+        "query_voxel_coords": [_coord(c) for c in result.query_coords],
+        "labels": labels,
+        "label_count": len(labels),
+        "labels_by_voxel": label_by_coord,
+        # Voxels that carry no prediction (not a label change -- no output exists).
+        "empty_query_voxel_coords": [_coord(c) for c in result.empty_coords],
+        "missing_query_voxel_coords": [_coord(c) for c in result.missing_coords],
+        "inference_stats": stats,
+        "note": (
+            "labels are argmax scores of two local sparse convolutions over the "
+            "view's max-pool vectors; empty/missing query voxels have no output"
+        ),
+    }
+
+
+def patch_output(result: "PatchResult") -> dict[str, Any]:
+    """Response for an in-place label patch between two views of one frame."""
+    entries = [
+        {
+            "change": entry.kind,
+            "kind": entry.kind,
+            "voxel_coord": _coord(entry.coord),
+            "coord": _coord(entry.coord),
+            "old_label": entry.old_label,
+            "new_label": entry.new_label,
+            "old_logits": entry.old_logits,
+            "new_logits": entry.new_logits,
+        }
+        for entry in result.entries
+    ]
+
+    # The complete "to" view label table on the query coordinates: applying the
+    # patch to previously loaded labels must reproduce this exactly.
+    labels: list[dict[str, Any]] = []
+    for coord in result.query_coords:
+        output = result.to_labels[coord]
+        if output is None:
+            continue
+        labels.append(
+            {
+                "voxel_coord": _coord(coord),
+                "coord": _coord(coord),
+                "label": output.label,
+                "class_index": output.label,
+                "logits": output.logits,
+                "scores": output.logits,
+            }
+        )
+
+    return {
+        "frame_id": result.from_view.frame.frame_id,
+        "from_view_id": result.from_view.view_id,
+        "to_view_id": result.to_view.view_id,
+        "view_id": result.to_view.view_id,
+        "num_classes": result.weights.num_classes,
+        "weights": result.weights.summary(),
+        "query_voxel_coords": [_coord(c) for c in result.query_coords],
+        "patch": entries,
+        "changes": entries,
+        "change_count": len(entries),
+        "counts": {
+            "added": sum(1 for e in result.entries if e.kind == "added"),
+            "changed": sum(1 for e in result.entries if e.kind == "changed"),
+            "removed": sum(1 for e in result.entries if e.kind == "removed"),
+            "unchanged": len(result.unchanged_coords),
+            "skipped": len(result.skipped_coords),
+        },
+        "unchanged_voxel_coords": [_coord(c) for c in result.unchanged_coords],
+        "skipped_voxel_coords": [_coord(c) for c in result.skipped_coords],
+        # Full replacement table on the query coordinates for the new view.
+        "labels": labels,
+        "label_count": len(labels),
+        "replay_matches_direct": result.replay_matches_direct,
+        "inference_stats": {
+            "query_count": len(result.query_coords),
+            "convolution_outputs_computed": result.convolution_outputs,
+            "skipped_outputs": len(result.skipped_coords),
+            "from_view_state_lookups": result.from_features.state_lookups,
+            "to_view_state_lookups": result.to_features.state_lookups,
+            "from_layer1_hidden_evaluations": result.from_features.hidden_evaluations,
+            "to_layer1_hidden_evaluations": result.to_features.hidden_evaluations,
+            "support_positions_per_output": (
+                len(support_coords(result.query_coords[0], result.weights.offsets))
+                if result.query_coords else 0
+            ),
+        },
+        "note": (
+            "apply 'patch' (added/changed/removed) to the labels loaded for "
+            "from_view_id; replay_matches_direct confirms the result equals a "
+            "direct classification on to_view_id"
+        ),
+    }

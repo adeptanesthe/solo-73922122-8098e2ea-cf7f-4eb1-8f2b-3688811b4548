@@ -11,7 +11,10 @@ required on the host.  It demonstrates:
     2. masking a point -> new view id,
     3. restoring it -> another new view id,
     4. branching and running backward on an OLD view,
-    5. atomic rejection of edits containing unknown point ids.
+    5. atomic rejection of edits containing unknown point ids,
+    6. sparse two-layer voxel classification and the in-place label patch
+       between occlusion views (added / changed / removed, skipped outputs,
+       and replay-equals-direct consistency).
 """
 
 from __future__ import annotations
@@ -160,6 +163,88 @@ def main() -> int:
     _, still = call("GET", f"/views/{v_initial}/output")
     check("initial view unchanged after rejected edit",
           still["voxels"][0]["winner_point_ids"] == [1, 2])
+
+    # 6. Voxel classification: occlusion-neighbour label patch --------------
+    print("\n[6] Voxel classification over the pooled vectors")
+    cls_cloud = {
+        "point_ids": [10, 11, 20, 30, 40, 50, 99],
+        "voxel_coords": [
+            [0, 0, 0], [0, 0, 0], [1, 0, 0], [2, 0, 0],
+            [3, 0, 0], [4, 0, 0], [0, 0, 9],
+        ],
+        "features": [
+            [2, 1], [1, 3], [3, 2], [0, 4], [4, 0], [1, 1], [2, 2],
+        ],
+    }
+    _, cup = call("POST", "/pointclouds", cls_cloud)
+    c_root = cup["view_id"]
+    _, cba = call("POST", f"/views/{c_root}/mask", {"point_ids": [10, 11]})
+    v_branch_a = cba["view_id"]
+    _, cbb = call("POST", f"/views/{c_root}/mask", {"point_ids": [30]})
+    v_branch_b = cbb["view_id"]
+
+    weights = {"layer1": {}, "layer2": {}}
+    for i, name in enumerate(
+        ["center", "x+", "x-", "y+", "y-", "z+", "z-"]
+    ):  # one independent matrix per direction
+        weights["layer1"][name] = [[1.0, 0.1 * i], [0.1 * i, 1.0]]
+        weights["layer2"][name] = [[1.0, 0.0], [0.2 * i, 1.0]]
+    c_queries = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0], [0, 0, 9]]
+
+    _, old_cls = call("POST", f"/views/{c_root}/classify",
+                      {"voxel_coords": c_queries, "weights": weights})
+    old_labels = {tuple(v["voxel_coord"]): v["label"] for v in old_cls["labels"]}
+    print("   labels loaded on the old view:",
+          json.dumps({str(k): v for k, v in sorted(old_labels.items())}))
+    check("single-view classification returns one label per non-empty query",
+          len(old_labels) == len(c_queries))
+
+    _, patch = call(
+        "POST", f"/views/{c_root}/classify",
+        {"voxel_coords": c_queries, "compare_view_id": v_branch_a,
+         "weights": weights},
+    )
+    print("   patch counts:", json.dumps(patch["counts"]))
+    for e in patch["patch"]:
+        print("    -", e["kind"], e["voxel_coord"],
+              "old=", e["old_label"], "new=", e["new_label"])
+    check("patch only lists added/changed/removed events",
+          {e["kind"] for e in patch["patch"]} <= {"added", "changed", "removed"})
+    check("occluding voxel A removes its label",
+          any(e["kind"] == "removed" and e["voxel_coord"] == [0, 0, 0]
+              for e in patch["patch"]))
+    check("unchanged outputs are skipped",
+          patch["counts"]["skipped"] >= 1
+          and [0, 0, 9] in patch["skipped_voxel_coords"])
+
+    # Apply the patch in place, then compare with a direct new-view query.
+    updated = dict(old_labels)
+    for e in patch["patch"]:
+        key = tuple(e["voxel_coord"])
+        if e["kind"] == "removed":
+            updated.pop(key, None)
+        else:
+            updated[key] = e["new_label"]
+    _, direct = call("POST", f"/views/{v_branch_a}/classify",
+                     {"voxel_coords": c_queries, "weights": weights})
+    direct_labels = {tuple(v["voxel_coord"]): v["label"]
+                     for v in direct["labels"]}
+    check("patched labels equal a direct classification of the new view",
+          updated == direct_labels, direct_labels, updated)
+    check("server self-check replay_matches_direct is true",
+          patch["replay_matches_direct"] is True)
+
+    # Sibling branches can also be diffed (added + removed).
+    _, cross = call(
+        "POST", f"/views/{v_branch_a}/classify",
+        {"voxel_coords": c_queries, "compare_view_id": v_branch_b,
+         "weights": weights},
+    )
+    cross_kinds = {tuple(e["voxel_coord"]): e["kind"] for e in cross["patch"]}
+    check("cross-branch patch re-adds A and removes C",
+          cross_kinds.get((0, 0, 0)) == "added"
+          and cross_kinds.get((2, 0, 0)) == "removed",
+          {"added": [0, 0, 0], "removed": [2, 0, 0]}, cross_kinds)
 
     print(f"\nResult: {PASS} passed, {FAIL} failed")
     print("Explore interactively at", BASE + "/docs")

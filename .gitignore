@@ -3,5 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.deps/
 *.egg-info/
 .DS_Store

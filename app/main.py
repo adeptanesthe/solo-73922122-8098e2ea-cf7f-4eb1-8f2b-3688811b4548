@@ -17,13 +17,30 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from .core import APIError, store
 from .demo import run_walkthrough
+from .demo_classification import (
+    _demo_weight_payload,
+    run_classification_demo,
+)
+from .classification import (
+    classification_patch,
+    classify_view,
+    parse_compare_ref,
+    parse_conv_weights,
+    parse_query_coords,
+)
 from .parsing import (
     parse_backward_payload,
     parse_edit_payload,
     parse_endpoint_edit,
     parse_pointcloud,
 )
-from .responses import frame_detail, frame_summary, view_output
+from .responses import (
+    classification_output,
+    frame_detail,
+    frame_summary,
+    patch_output,
+    view_output,
+)
 
 logger = logging.getLogger("voxel-pool-api")
 
@@ -41,8 +58,15 @@ app = FastAPI(
         "recomputed; the new view stores just that delta.\n"
         "* Backward submits upstream voxel gradients for a view and returns "
         "sparse point gradients routed to the point ids that won at that time.\n"
-        "* Edits mentioning unknown point ids reject the entire request.\n\n"
-        "Start with `POST /demo/walkthrough` or expand the examples below."
+        "* Edits mentioning unknown point ids reject the entire request.\n"
+        "* `POST /views/{view_id}/classify` runs a two-layer sparse voxel "
+        "classifier over the stored max-pool vectors (center + six face "
+        "neighbours, per-direction matrices, ReLU then smallest-index argmax). "
+        "Pass `compare_view_id` for an in-place label patch between two views "
+        "of one frame, including sibling branches; outputs whose pooled "
+        "support is unchanged are skipped.\n\n"
+        "Start with `POST /demo/walkthrough` or `POST /demo/classification`, "
+        "or expand the examples below."
     ),
 )
 
@@ -162,6 +186,36 @@ BACKWARD_EXAMPLES = {
         "value": {
             "voxel_coords": [[0, 0, 0], [1, 0, 0]],
             "grad_values": [[1.0, 2.0], [3.0, 4.0]],
+        },
+    },
+}
+
+
+def _classify_weight_example() -> dict[str, Any]:
+    # One independent matrix per direction: center + six face neighbours.
+    layer1, layer2 = {}, {}
+    for i, name in enumerate(
+        ["center", "x+", "x-", "y+", "y-", "z+", "z-"]
+    ):
+        layer1[name] = [[1.0, 0.1 * i], [0.1 * i, 1.0]]
+        layer2[name] = [[1.0, 0.0], [0.2 * i, 1.0]]
+    return {"layer1": layer1, "layer2": layer2}
+
+
+CLASSIFY_EXAMPLES = {
+    "single_view": {
+        "summary": "Classify queried voxels on one view",
+        "value": {
+            "voxel_coords": [[0, 0, 0], [1, 0, 0]],
+            "weights": _classify_weight_example(),
+        },
+    },
+    "label_patch": {
+        "summary": "Label patch vs another view of the same frame (sibling branch OK)",
+        "value": {
+            "voxel_coords": [[0, 0, 0], [1, 0, 0]],
+            "compare_view_id": 2,
+            "weights": _classify_weight_example(),
         },
     },
 }
@@ -529,6 +583,103 @@ def backward_by_body(
 
 
 # --------------------------------------------------------------------------- #
+# Voxel classification (two-layer sparse conv over pooled vectors)
+# --------------------------------------------------------------------------- #
+def _run_classification(base: Any, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise APIError(
+            422, "INVALID_BODY",
+            "classification body must be a JSON object with voxel_coords and weights",
+        )
+    view = store.resolve_view(base)
+    frame = view.frame
+
+    # A view id echoed in the body must agree with the path reference.
+    body_view_ref = payload.get("view_id", payload.get("viewId"))
+    if body_view_ref is not None:
+        other = store.resolve_view(body_view_ref)
+        if other.view_id != view.view_id:
+            raise APIError(
+                409, "VIEW_MISMATCH",
+                f"path view {view.view_id} differs from body view {other.view_id}",
+            )
+        view = other
+
+    weights = parse_conv_weights(payload, frame)
+    query_coords = parse_query_coords(payload, frame)
+    compare_ref = parse_compare_ref(payload)
+
+    if compare_ref is None:
+        result = classify_view(view, query_coords, weights)
+        return classification_output(result)
+
+    target = store.resolve_view(compare_ref)
+    if target.frame is not frame:
+        raise APIError(
+            409, "VIEW_FRAME_MISMATCH",
+            f"view {view.view_id} and compare view {target.view_id} belong to "
+            f"different frames; a label patch needs two views of one frame",
+            {"frame_id": frame.frame_id,
+             "compare_frame_id": target.frame.frame_id},
+        )
+    patch = classification_patch(view, target, query_coords, weights)
+    return patch_output(patch)
+
+
+@router.post("/views/{view_id}/classify", tags=["voxel classification"])
+def classify_view_by_path(
+    view_id: str,
+    payload: dict[str, Any] = Body(..., openapi_examples=CLASSIFY_EXAMPLES),
+) -> dict[str, Any]:
+    return _run_classification(view_id, payload)
+
+
+@router.post("/classify", tags=["voxel classification"])
+def classify_by_body(
+    payload: dict[str, Any] = Body(
+        ...,
+        openapi_examples={
+            "body": {
+                "summary": "Classify with view_id in the JSON body",
+                "value": {
+                    "view_id": 1,
+                    "voxel_coords": [[0, 0, 0], [1, 0, 0]],
+                    "weights": _classify_weight_example(),
+                },
+            },
+            "patch_body": {
+                "summary": "Label patch with both view ids in the body",
+                "value": {
+                    "view_id": 1,
+                    "compare_view_id": 2,
+                    "voxel_coords": [[0, 0, 0]],
+                    "weights": _classify_weight_example(),
+                },
+            },
+        },
+    ),
+) -> dict[str, Any]:
+    ref = payload.get("view_id", payload.get("viewId", payload.get("id")))
+    if ref is None:
+        raise APIError(422, "VIEW_REQUIRED", "view_id is required in the request body")
+    return _run_classification(str(ref), payload)
+
+
+@router.post(
+    "/pointclouds/{frame_id}/views/{view_ref}/classify",
+    tags=["voxel classification"],
+)
+def classify_frame_view(
+    frame_id: str,
+    view_ref: str,
+    payload: dict[str, Any] = Body(..., openapi_examples=CLASSIFY_EXAMPLES),
+) -> dict[str, Any]:
+    store.get_frame(frame_id)
+    view = store.resolve_view(view_ref, frame_id=frame_id)
+    return _run_classification(str(view.view_id), payload)
+
+
+# --------------------------------------------------------------------------- #
 # Self-checking demo
 # --------------------------------------------------------------------------- #
 @router.post("/demo/walkthrough", tags=["demo"])
@@ -539,6 +690,16 @@ def demo_walkthrough() -> dict[str, Any]:
 @router.get("/demo/walkthrough", tags=["demo"])
 def demo_walkthrough_get() -> dict[str, Any]:
     return run_walkthrough(store)
+
+
+@router.post("/demo/classification", tags=["demo"])
+def demo_classification() -> dict[str, Any]:
+    return run_classification_demo(store)
+
+
+@router.get("/demo/classification", tags=["demo"])
+def demo_classification_get() -> dict[str, Any]:
+    return run_classification_demo(store)
 
 
 # --------------------------------------------------------------------------- #
